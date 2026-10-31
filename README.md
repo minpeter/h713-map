@@ -1,7 +1,7 @@
 # h713-map
 
 Projection mapping for the MagCubic HY320 (Allwinner H713, 1920x1080 panel) running the
-H713 Linux project's Debian 13 image. A USB webcam next to the lens scans the room with
+[H713 Linux](https://github.com/well0nez/allwinner-h713-linux) project's Debian 13 image. A USB webcam next to the lens scans the room with
 Gray-code patterns. You mark surfaces (a wall section, the faces of a box) and give each one
 an image, a video, a colour or a test grid. `h713-map run` then draws them full screen on the
 projector's framebuffer, warped so that each picture sits on its surface. A web editor on the
@@ -285,3 +285,15 @@ Projector error is in projector pixels; grid-line error is in camera pixels.
 * `PygameDisplay` was tested here with SDL's dummy driver only.
 * `V4L2Camera` was not run against a real camera: none was available. Its control handling
   follows UVC/V4L2 conventions, and the `--list-ctrls` parser is tested on sample output.
+
+## Why the framebuffer, not Wayland
+
+On the HY320's display firmware ("ADT-3 2024") the H713 Linux image's video plane stays dark, so a
+Wayland client drawn through `h713-warp` never reaches the wall; the RGB (primary) plane works. The
+`h713-map` unit therefore stops the image's own display services, unbinds fbcon and writes frames to
+`/dev/fb0`, and puts everything back when it stops. On a board whose video plane works, the
+`pygame` display under `cage` is the other way out.
+
+## License
+
+MIT - see [LICENSE](LICENSE).
