@@ -1,0 +1,27 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "h713-map"
+version = "0.1.0"
+description = "Projection mapping for the H713 projector: Gray-code camera scan, surfaces, compositor"
+readme = "README.md"
+requires-python = ">=3.11"
+# numpy and OpenCV come from Debian (python3-numpy, python3-opencv) on the device, so they are not
+# hard requirements here (pip cannot see apt's OpenCV); the extras are for pip-only environments.
+dependencies = []
+
+[project.optional-dependencies]
+pip = ["numpy", "opencv-python-headless"]
+display = ["pygame"]
+test = ["pytest"]
+
+[project.scripts]
+h713-map = "h713map.cli:main"
+
+[tool.setuptools]
+packages = ["h713map"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
