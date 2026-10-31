@@ -1,0 +1,47 @@
+# h713-map.service - projection mapping on the projector's RGB plane (/dev/fb0), web editor on port 8090.
+#
+# No [Install] section: not enabled and not wanted by anything; `systemctl start h713-map` switches the projector into mapping mode,
+# `systemctl stop h713-map` switches it back to the normal picture path.
+#
+# Why the framebuffer: on this display-firmware generation the video plane that h713-warp draws Wayland clients
+# (cage, Kodi) onto stays dark, while the primary RGB plane shows /dev/fb0 once h713-tv, h713-warp, h713-osd and
+# h713-keys are stopped and the framebuffer console is unbound (measured on the HY320). So this unit:
+# * Conflicts= h713-osd, h713-warp and h713-keys: systemd stops them when this starts (Kodi, the desktop and
+#   the browser are BindsTo=h713-warp and end with it);
+# * ExecStartPre stops every h713-tv@ instance (a template instance cannot be named in Conflicts=) and unbinds
+#   fbcon, whose cursor and messages would otherwise be drawn over the picture;
+# * ExecStopPost binds fbcon again and starts the normal path. `--no-block`: while this unit is stopping, a
+#   blocking start of a unit it conflicts with would wait for this very stop - a deadlock until the timeout.
+#   The commands run however the service ended (stop, crash, SIGKILL), so the projector always comes back.
+# The "+" commands run as root outside the sandbox (systemctl, /sys); h713-map itself runs as root too because
+# it writes /dev/fb0, but with the file system read-only except its state directory.
+#
+# The web editor (scene, uploads) listens on all addresses, port 8090: http://192.168.4.1:8090/ from a phone on
+# the projector's Wi-Fi. The AP password is public, so set a password for the editor in
+# /etc/h713/h713-map.env:  H713_MAP_PASSWORD=...   (or bind it elsewhere: --bind 127.0.0.1).
+[Unit]
+Description=h713-map projection mapping (framebuffer) with web editor on :8090
+Conflicts=h713-osd.service h713-warp.service h713-keys.service
+After=h713-osd.service h713-warp.service h713-keys.service network.target
+
+[Service]
+Type=simple
+EnvironmentFile=-/etc/h713/h713-map.env
+Environment=PYTHONUNBUFFERED=1
+ExecStartPre=+/bin/systemctl stop h713-tv@*.service
+ExecStartPre=+/usr/local/bin/h713-map fbcon unbind
+ExecStart=/usr/local/bin/h713-map run --display fb --scene /var/lib/h713-map/scene.json --serve 8090
+ExecStopPost=+/usr/local/bin/h713-map fbcon bind
+ExecStopPost=+/bin/systemctl --no-block start h713-tv@video1.service h713-warp.service h713-osd.service h713-keys.service
+KillSignal=SIGTERM
+TimeoutStopSec=10s
+StateDirectory=h713-map
+WorkingDirectory=/var/lib/h713-map
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes

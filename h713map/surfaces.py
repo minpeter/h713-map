@@ -6,8 +6,11 @@ major; its outer corners play the role of the quad's corners.
 """
 from __future__ import annotations
 
+import contextlib
 import json
-from dataclasses import asdict, dataclass, field
+import os
+import tempfile
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 
 import cv2
@@ -49,7 +52,13 @@ class Content:
             raise ValueError(f"content kind {self.kind!r} not in {CONTENT_KINDS}")
         if self.kind in ("image", "video") and not self.path:
             raise ValueError(f"{self.kind} content needs a path")
+        if self.path is not None and not isinstance(self.path, str):
+            raise ValueError("content path must be a string")
         self.color = format_color(parse_color(self.color))
+        self.cells = int(self.cells)
+        self.line = float(self.line)
+        if not 1 <= self.cells <= 256 or not 0 <= self.line <= 1000:
+            raise ValueError("grid cells must be 1..256 and line 0..1000")
 
     @classmethod
     def parse(cls, spec: str) -> "Content":
@@ -73,18 +82,29 @@ class Surface:
     opacity: float = 1.0
     feather: float = 2.0  # soft edge width in projector pixels (0 = antialiased hard edge)
     enabled: bool = True
+    test_pattern: bool = False  # show an alignment grid instead of the content
 
     def __post_init__(self):
+        if not isinstance(self.name, str) or not self.name.strip() or len(self.name) > 64:
+            raise ValueError(f"bad surface name {self.name!r}")
         c = np.asarray(self.corners, float)
-        if c.shape != (4, 2):
+        if c.shape != (4, 2) or not np.isfinite(c).all():
             raise ValueError(f"surface {self.name!r}: corners must be 4 x [x, y]")
         self.corners = c.tolist()
         if self.mesh is not None:
             m = np.asarray(self.mesh, float)
-            if m.ndim != 3 or m.shape[2] != 2 or m.shape[0] < 2 or m.shape[1] < 2:
+            if m.ndim != 3 or m.shape[2] != 2 or m.shape[0] < 2 or m.shape[1] < 2 or not np.isfinite(m).all():
                 raise ValueError(f"surface {self.name!r}: mesh must be rows x cols x [x, y], rows, cols >= 2")
+            if m.shape[0] * m.shape[1] > 64 * 64:
+                raise ValueError(f"surface {self.name!r}: mesh larger than 64 x 64")
             self.mesh = m.tolist()
             self.corners = [m[0, 0].tolist(), m[0, -1].tolist(), m[-1, -1].tolist(), m[-1, 0].tolist()]
+        if not (np.isfinite(float(self.opacity)) and np.isfinite(float(self.feather))):
+            raise ValueError(f"surface {self.name!r}: opacity and feather must be numbers")
+        self.opacity = float(np.clip(float(self.opacity), 0.0, 1.0))
+        self.feather = float(np.clip(float(self.feather), 0.0, 500.0))
+        self.enabled = bool(self.enabled)
+        self.test_pattern = bool(self.test_pattern)
 
     def control_points(self) -> np.ndarray:
         """rows x cols x 2 control points (a quad is a 2 x 2 mesh)."""
@@ -94,9 +114,13 @@ class Surface:
         return np.array([[c[0], c[1]], [c[3], c[2]]])
 
     def to_mesh(self, rows: int, cols: int) -> "Surface":
-        """Perspective-correct subdivision of the quad into a rows x cols mesh."""
-        return Surface(self.name, self.corners, self.content, subdivide_quad(self.corners, rows, cols).tolist(),
-                       self.opacity, self.feather, self.enabled)
+        """Perspective-correct subdivision of the outer corners into a rows x cols mesh (a 2 x 2
+        mesh is a quad again). Interior points of an existing mesh are reset."""
+        if rows < 2 or cols < 2:
+            raise ValueError("a mesh needs at least 2 x 2 points")
+        if (rows, cols) == (2, 2):
+            return replace(self, mesh=None)
+        return replace(self, mesh=subdivide_quad(self.corners, rows, cols).tolist())
 
     def outline(self) -> np.ndarray:
         """Outer boundary polygon (projector pixels)."""
@@ -138,9 +162,17 @@ class Scene:
     height: int = 1080
     background: str = "#000000"
     surfaces: list[Surface] = field(default_factory=list)
+    blackout: bool = False  # everything black (the surfaces are kept)
 
     def __post_init__(self):
+        self.width, self.height = int(self.width), int(self.height)
+        if not (16 <= self.width <= 8192 and 16 <= self.height <= 8192):
+            raise ValueError(f"bad scene size {self.width}x{self.height}")
         self.background = format_color(parse_color(self.background))
+        self.blackout = bool(self.blackout)
+        names = [s.name for s in self.surfaces]
+        if len(set(names)) != len(names):
+            raise ValueError("surface names must be unique")
 
     def surface(self, name: str) -> Surface:
         for s in self.surfaces:
@@ -162,7 +194,7 @@ class Scene:
 
     def to_dict(self) -> dict:
         d = {"version": SCENE_VERSION, "width": self.width, "height": self.height,
-             "background": self.background, "surfaces": []}
+             "background": self.background, "blackout": self.blackout, "surfaces": []}
         for s in self.surfaces:
             sd = asdict(s)
             if sd["mesh"] is None:
@@ -173,25 +205,48 @@ class Scene:
 
     @classmethod
     def from_dict(cls, d: dict) -> "Scene":
+        """Build and validate a scene; any malformed input raises ValueError."""
+        if not isinstance(d, dict):
+            raise ValueError("a scene is a JSON object")
         v = d.get("version", SCENE_VERSION)
-        if v > SCENE_VERSION:
-            raise ValueError(f"scene version {v} is newer than this program ({SCENE_VERSION})")
-        surfaces = []
-        for sd in d.get("surfaces", []):
-            sd = dict(sd)
-            sd["content"] = Content(**sd.get("content", {}))
-            surfaces.append(Surface(**sd))
-        return cls(int(d.get("width", 1920)), int(d.get("height", 1080)), d.get("background", "#000000"), surfaces)
+        if not isinstance(v, int) or v > SCENE_VERSION:
+            raise ValueError(f"scene version {v!r} is not supported (this program writes {SCENE_VERSION})")
+        try:
+            surfaces = []
+            for sd in d.get("surfaces", []):
+                sd = dict(sd)
+                sd["content"] = Content(**sd.get("content", {}))
+                surfaces.append(Surface(**sd))
+            return cls(d.get("width", 1920), d.get("height", 1080), d.get("background", "#000000"), surfaces,
+                       d.get("blackout", False))
+        except (TypeError, KeyError, AttributeError) as e:
+            raise ValueError(f"bad scene: {e}") from None
 
     def save(self, path) -> None:
+        """Write atomically (temporary file in the same directory, fsync, rename): a reader
+        such as ``run`` sees the old file or the new one, never a partial one."""
         p = Path(path)
-        tmp = p.with_name(p.name + ".tmp")
-        tmp.write_text(json.dumps(self.to_dict(), indent=2) + "\n")
-        tmp.replace(p)
+        data = (json.dumps(self.to_dict(), indent=2) + "\n").encode()
+        fd, tmp = tempfile.mkstemp(prefix=f".{p.name}.", dir=p.parent or ".")
+        try:
+            with os.fdopen(fd, "wb") as f:
+                f.write(data)
+                f.flush()
+                os.fsync(f.fileno())
+            os.chmod(tmp, 0o644)
+            os.replace(tmp, p)
+        except BaseException:
+            with contextlib.suppress(OSError):
+                os.unlink(tmp)
+            raise
 
     @classmethod
     def load(cls, path) -> "Scene":
-        return cls.from_dict(json.loads(Path(path).read_text()))
+        try:
+            d = json.loads(Path(path).read_text())
+        except json.JSONDecodeError as e:
+            raise ValueError(f"{path}: {e}") from None
+        return cls.from_dict(d)
 
 
 def surface_from_camera(corr: Correspondence, cam_corners, name: str, content: Content | None = None,

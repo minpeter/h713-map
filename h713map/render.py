@@ -5,12 +5,13 @@ cell maps its rectangle of the content image to the projector quadrilateral by a
 homography (``cv2.getPerspectiveTransform``), so a quad is an exact perspective
 warp and a mesh is piecewise perspective. The per-surface inverse map (projector
 pixel -> content pixel), its bounding box and the feathered alpha mask depend
-only on geometry, so ``Renderer`` computes them once and each frame costs one
-``cv2.remap`` and one blend per surface.
+only on geometry, so ``Renderer`` computes them once; static layers are cached as
+pictures, and a frame with video costs one ``cv2.remap`` and one blend per video
+surface (plus a blend per static surface drawn above a video).
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
+import os
 from pathlib import Path
 
 import cv2
@@ -60,8 +61,11 @@ class _Static:
 
 
 class _Video:
-    """Looping video; frame for time t = floor(t * fps) mod length (sequential reads when
-    playing forward, a seek otherwise)."""
+    """Looping video; frame for time t = floor(t * fps) mod length. Playing forward reads
+    on; when rendering falls behind, the late frames are grabbed and dropped (cheaper than a
+    seek, which decodes from the previous keyframe); a seek only for a jump or a wrap."""
+
+    MAX_SKIP = 12
 
     def __init__(self, path: str):
         self.cap = cv2.VideoCapture(path)
@@ -69,12 +73,11 @@ class _Video:
             raise FileNotFoundError(f"cannot open video {path}")
         self.fps = self.cap.get(cv2.CAP_PROP_FPS) or 25.0
         self.count = int(self.cap.get(cv2.CAP_PROP_FRAME_COUNT)) or 0
-        self.pos = -1
-        self.img = None
         ok, img = self.cap.read()
         if not ok:
             raise ValueError(f"no frames in video {path}")
         self.img, self.pos = img, 0
+        self.dropped = 0
 
     def frame(self, t: float):
         idx = int(np.floor(t * self.fps))
@@ -82,12 +85,17 @@ class _Video:
             idx %= self.count
         if idx == self.pos:
             return self.img
-        if idx != self.pos + 1:
+        ahead = idx - self.pos
+        if ahead < 0 or ahead > self.MAX_SKIP:
             self.cap.set(cv2.CAP_PROP_POS_FRAMES, idx)
-        ok, img = self.cap.read()
-        if not ok:  # end of a stream without a frame count: start over
+            ahead = 1
+        for _ in range(ahead - 1):
+            self.cap.grab()
+        self.dropped += ahead - 1
+        ok, img = self.cap.read(self.img)
+        if not ok:  # end of a stream without a (right) frame count: start over
             self.cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
-            ok, img = self.cap.read()
+            ok, img = self.cap.read(self.img)
             idx = 0
         if ok:
             self.img, self.pos = img, idx
@@ -97,13 +105,47 @@ class _Video:
         self.cap.release()
 
 
-@dataclass
 class _Warp:
-    x0: int
-    y0: int
-    map1: np.ndarray  # fixed-point maps for cv2.remap
-    map2: np.ndarray
-    alpha: np.ndarray  # float32 (h, w, 1)
+    """Geometry of one surface in the frame: fixed-point remap maps for its bounding box and
+    the blend plan derived from the alpha mask, all precomputed once."""
+
+    def __init__(self, x0: int, y0: int, map1: np.ndarray, map2: np.ndarray, alpha: np.ndarray):
+        self.x0, self.y0 = x0, y0
+        self.map1, self.map2 = map1, map2
+        a = alpha.astype(np.float32)
+        self.shape = a.shape
+        eps = 1.0 / 512
+        full = a >= 1.0 - eps
+        part = (a > eps) & ~full
+        # mostly opaque or empty pixels: copy the opaque ones, blend the rim by index;
+        # mostly translucent (opacity < 1, wide feather): blend the whole box at once
+        self.dense = part.sum() > 0.25 * a.size
+        if self.dense:
+            self.w_src = a
+            self.w_dst = (1.0 - a).astype(np.float32)
+        else:
+            self.full = full.astype(np.uint8)  # mask for cv2.copyTo (SIMD; numpy's where= is ~100x slower)
+            self.ey, self.ex = np.nonzero(part)
+            self.ea = a[self.ey, self.ex][:, None]
+        self.buf = np.empty(a.shape + (3,), np.uint8)
+
+    def warp(self, img: np.ndarray) -> np.ndarray:
+        """Content image -> bounding-box image (into a reused buffer)."""
+        if img.ndim == 2:
+            img = cv2.cvtColor(img, cv2.COLOR_GRAY2BGR)
+        return cv2.remap(img, self.map1, self.map2, cv2.INTER_LINEAR, dst=self.buf,
+                         borderMode=cv2.BORDER_REPLICATE)
+
+    def blend(self, out: np.ndarray, src: np.ndarray) -> None:
+        h, w = self.shape
+        roi = out[self.y0:self.y0 + h, self.x0:self.x0 + w]
+        if self.dense:
+            roi[:] = cv2.blendLinear(roi, src, self.w_dst, self.w_src)
+            return
+        cv2.copyTo(src, self.full, roi)  # in place: roi is a row-strided view, which OpenCV writes into
+        if len(self.ey):
+            r = roi[self.ey, self.ex].astype(np.float32)
+            roi[self.ey, self.ex] = (r + (src[self.ey, self.ex] - r) * self.ea + 0.5).astype(np.uint8)
 
 
 def _cell_homographies(points: np.ndarray, cw: int, ch: int) -> np.ndarray:
@@ -204,16 +246,39 @@ def build_warp(surface: Surface, content_wh: tuple[int, int], frame_wh: tuple[in
         mx.flat[idx] = (M[0, 0] * px + M[0, 1] * py + M[0, 2]) / den
         my.flat[idx] = (M[1, 0] * px + M[1, 1] * py + M[1, 2]) / den
     map1, map2 = cv2.convertMaps(mx, my, cv2.CV_16SC2)
-    return _Warp(x0, y0, map1, map2, alpha[..., None])
+    return _Warp(x0, y0, map1, map2, alpha)
+
+
+TEST_PATTERN = Content("grid", color="#ffffff", cells=8)
+
+
+def is_dynamic(surface: Surface) -> bool:
+    """True when the surface's picture changes with time (video that is not replaced by the
+    test pattern)."""
+    return surface.content.kind == "video" and not surface.test_pattern
 
 
 class Renderer:
-    """Composes scenes; caches content sources and per-surface warps between frames."""
+    """Composes scenes, caching everything that does not change between frames.
+
+    * content sources (decoded images, generated grids, open videos) and per-surface warps
+      (remap maps + blend plan) are kept while a surface with the same geometry and content
+      is in the scene;
+    * the layers below the first video surface are baked into one cached base frame; a frame
+      then costs a copy of the base plus, per surface from the first video one up, a remap
+      (video; static layers above video keep their warped picture) and a blend.
+
+    ``compose`` returns a read-only array owned by the renderer, valid until the next call.
+    """
 
     def __init__(self, base_dir: str | Path | None = None):
         self.base_dir = Path(base_dir) if base_dir else None
         self._sources: dict = {}
         self._warps: dict = {}
+        self._warped: dict = {}  # layer key -> warped picture of a static layer above video
+        self._base = None
+        self._base_key = None
+        self._out = None
 
     def _path(self, p: str) -> str:
         pp = Path(p).expanduser()
@@ -221,75 +286,121 @@ class Renderer:
             pp = self.base_dir / pp
         return str(pp)
 
-    def _source(self, surface: Surface):
-        c: Content = surface.content
+    def _content_key(self, surface: Surface) -> tuple:
+        c: Content = TEST_PATTERN if surface.test_pattern else surface.content
         if c.kind in ("grid", "color"):
-            size = content_size(surface)
-            key = (c.kind, c.color, c.cells, c.line, size)
-        else:
-            key = (c.kind, self._path(c.path))
-        src = self._sources.get(key)
+            return (c.kind, c.color, c.cells, c.line, content_size(surface))
+        path = self._path(c.path)
+        if c.kind == "image":  # a replaced file (same name, new upload) is read again
+            try:
+                st = os.stat(path)
+                return ("image", path, st.st_mtime_ns, st.st_size)
+            except OSError:
+                return ("image", path, None, None)
+        return ("video", path)
+
+    def _source(self, ckey: tuple):
+        src = self._sources.get(ckey)
         if src is None:
-            if c.kind == "grid":
-                src = _Static(grid_image(*size, cells=c.cells, color=c.color, line=c.line))
-            elif c.kind == "color":
-                bgr = tuple(reversed(parse_color(c.color)))
-                src = _Static(np.full((2, 2, 3), bgr, np.uint8))
-            elif c.kind == "image":
-                img = cv2.imread(key[1], cv2.IMREAD_COLOR)
+            kind = ckey[0]
+            if kind == "grid":
+                src = _Static(grid_image(*ckey[4], cells=ckey[2], color=ckey[1], line=ckey[3]))
+            elif kind == "color":
+                src = _Static(np.full((2, 2, 3), tuple(reversed(parse_color(ckey[1]))), np.uint8))
+            elif kind == "image":
+                img = cv2.imread(ckey[1], cv2.IMREAD_COLOR)
                 if img is None:
-                    raise FileNotFoundError(f"cannot read image {key[1]}")
+                    raise FileNotFoundError(f"cannot read image {ckey[1]}")
                 src = _Static(img)
             else:
-                src = _Video(key[1])
-            self._sources[key] = src
+                src = _Video(ckey[1])
+            self._sources[ckey] = src
         return src
 
+    def _layer(self, s: Surface, frame_wh, t: float, used: set):
+        """(layer key, source, warp) for one surface; marks what it uses."""
+        ckey = self._content_key(s)
+        src = self._source(ckey)
+        img = src.frame(t)
+        ch, cw = img.shape[:2]
+        geom = (tuple(map(tuple, s.control_points().reshape(-1, 2).round(4))), s.feather, s.opacity)
+        wkey = (geom, (cw, ch), tuple(frame_wh))
+        if wkey not in self._warps:
+            self._warps[wkey] = build_warp(s, (cw, ch), frame_wh)
+        lkey = (ckey, wkey)
+        used.update((ckey, wkey, lkey))
+        return lkey, img, self._warps[wkey]
+
     def is_static(self, scene: Scene) -> bool:
-        """True when no surface shows video: the frame never changes."""
-        return not any(s.enabled and s.content.kind == "video" for s in scene.surfaces)
+        """True when the frame never changes (no video shown, or blackout)."""
+        return scene.blackout or not any(s.enabled and s.opacity > 0 and is_dynamic(s) for s in scene.surfaces)
 
     def compose(self, scene: Scene, t: float = 0.0) -> np.ndarray:
         W, H = scene.width, scene.height
-        bg = tuple(reversed(parse_color(scene.background)))
-        out = np.empty((H, W, 3), np.uint8)
-        out[:] = bg
-        used = set()
-        for s in scene.surfaces:
-            if not s.enabled or s.opacity <= 0:
-                continue
-            img = self._source(s).frame(t)
-            ch, cw = img.shape[:2]
-            key = (s.name, tuple(map(tuple, s.control_points().reshape(-1, 2).round(4))), (cw, ch),
-                   s.feather, s.opacity, (W, H))
-            used.add(key)
-            warp = self._warps.get(key)
-            if warp is None and key not in self._warps:
-                warp = self._warps[key] = build_warp(s, (cw, ch), (W, H))
-            if warp is None:
-                continue
-            h, w = warp.alpha.shape[:2]
-            roi = out[warp.y0:warp.y0 + h, warp.x0:warp.x0 + w]
-            src = cv2.remap(img, warp.map1, warp.map2, cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
-            blended = roi.astype(np.float32) + (src.astype(np.float32) - roi) * warp.alpha
-            roi[:] = np.clip(blended + 0.5, 0, 255).astype(np.uint8)
-        for k in [k for k in self._warps if k not in used]:  # drop warps of edited surfaces
-            del self._warps[k]
-        return out
+        if scene.blackout:
+            layers, bg = [], (0, 0, 0)
+        else:
+            layers = [s for s in scene.surfaces if s.enabled and s.opacity > 0]
+            bg = tuple(reversed(parse_color(scene.background)))
+        k = next((i for i, s in enumerate(layers) if is_dynamic(s)), len(layers))
+        used: set = set()
+        below = [self._layer(s, (W, H), t, used) for s in layers[:k]]
+        base_key = (W, H, bg, tuple(lk for lk, _, _ in below))
+        if base_key != self._base_key:
+            base = np.empty((H, W, 3), np.uint8)
+            base[:] = bg
+            for _, img, warp in below:
+                if warp is not None:
+                    warp.blend(base, warp.warp(img))
+            base.flags.writeable = False
+            self._base, self._base_key = base, base_key
+        result = self._base
+        if k < len(layers):
+            if self._out is None or self._out.shape != (H, W, 3):
+                self._out = np.empty((H, W, 3), np.uint8)
+            out = self._out
+            out.flags.writeable = True
+            np.copyto(out, self._base)
+            for s in layers[k:]:
+                lkey, img, warp = self._layer(s, (W, H), t, used)
+                if warp is None:
+                    continue
+                if is_dynamic(s):
+                    warped = warp.warp(img)
+                else:
+                    warped = self._warped.get(lkey)
+                    if warped is None:
+                        warped = self._warped[lkey] = warp.warp(img).copy()
+                warp.blend(out, warped)
+            out.flags.writeable = False
+            result = out
+        self._gc(used)
+        return result
+
+    def _gc(self, used: set) -> None:
+        """Drop what the scene no longer uses (edited surfaces, replaced content)."""
+        for k in [k for k in self._sources if k not in used]:
+            self._sources.pop(k).close()
+        for d in (self._warps, self._warped):
+            for k in [k for k in d if k not in used]:
+                del d[k]
 
     def close(self):
         for s in self._sources.values():
             s.close()
         self._sources.clear()
         self._warps.clear()
+        self._warped.clear()
+        self._base = self._base_key = self._out = None
 
 
 def compose(scene: Scene, t: float = 0.0, renderer: Renderer | None = None) -> np.ndarray:
-    """Render ``scene`` at time ``t`` (seconds) into a projector frame (uint8 BGR)."""
+    """Render ``scene`` at time ``t`` (seconds) into a projector frame (uint8 BGR). With a
+    ``renderer`` the result is its read-only buffer; without, a fresh writable array."""
     if renderer is not None:
         return renderer.compose(scene, t)
     r = Renderer()
     try:
-        return r.compose(scene, t)
+        return r.compose(scene, t).copy()
     finally:
         r.close()

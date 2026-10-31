@@ -1,0 +1,29 @@
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
+html, body { margin: 0; background: #15171a; color: #e6e6e6; font: 15px/1.35 system-ui, sans-serif; }
+header, .row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 8px; }
+header { background: #202328; position: sticky; top: 0; z-index: 2; }
+.grow { flex: 1; }
+.muted { color: #9aa0a6; }
+.small { font-size: 12px; }
+#status.ok { color: #7bd88f; }
+#status.warn { color: #ffcc66; }
+#status.err { color: #ff6b6b; }
+#stage { padding: 0 8px; }
+#canvas { display: block; width: 100%; touch-action: none; background: #000; border: 1px solid #444;
+          -webkit-user-select: none; user-select: none; }
+button, select, input[type=text], input[type=number] {
+  min-height: 40px; padding: 6px 12px; border-radius: 8px; border: 1px solid #4a4f57;
+  background: #2b2f36; color: inherit; font: inherit; }
+button:active { background: #3a404a; }
+button.on { background: #b33; border-color: #d55; }
+button.danger { border-color: #a44; color: #ff8a8a; }
+input[type=number] { width: 5.5em; }
+input[type=color] { width: 48px; height: 36px; border: none; background: none; padding: 0; }
+input[type=range] { width: 100%; }
+#nudge button { min-width: 48px; }
+#props { padding: 8px; border-top: 1px solid #333; }
+#props .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: 10px 16px; align-items: end; }
+#props label { display: flex; flex-direction: column; gap: 4px; }
+label.inline, .inline { display: flex !important; flex-direction: row !important; align-items: center; gap: 6px; }
+progress { width: 100%; }

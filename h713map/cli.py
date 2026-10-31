@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import os
 import sys
 import time
 from pathlib import Path
@@ -12,6 +13,7 @@ import numpy as np
 from . import __version__
 from .correspond import Correspondence
 from .graycode import GrayCode, scan
+from .display import DISPLAYS
 from .surfaces import Content, Scene, Surface, order_quad, surface_from_camera
 
 
@@ -85,7 +87,7 @@ def cmd_calibrate(a) -> int:
         from .camera import V4L2Camera, auto_lock
         from .display import open_display
 
-        disp = open_display(a.display or "pygame", (a.width, a.height))
+        disp = open_display(a.display, (a.width, a.height))
         gc = GrayCode(*disp.size, phase_period=a.phase_period)
         cam = V4L2Camera(a.camera, a.cam_width, a.cam_height)
         try:
@@ -210,38 +212,124 @@ def cmd_render(a) -> int:
     return 0
 
 
+def _file_key(path: Path):
+    try:
+        st = path.stat()
+        return (st.st_ino, st.st_mtime_ns, st.st_size)
+    except OSError:
+        return None
+
+
+class _Stats:
+    """Frame timing, logged every ``every`` seconds."""
+
+    def __init__(self, every: float):
+        self.every = every
+        self.reset(time.monotonic())
+
+    def reset(self, now: float):
+        self.t0, self.n, self.compose, self.show, self.worst = now, 0, 0.0, 0.0, 0.0
+
+    def add(self, compose: float, show: float):
+        self.n += 1
+        self.compose += compose
+        self.show += show
+        self.worst = max(self.worst, compose + show)
+
+    def maybe_log(self, now: float, dynamic: bool) -> str | None:
+        if not self.every or now - self.t0 < self.every:
+            return None
+        dt = now - self.t0
+        if self.n == 0:
+            line = f"stats: static scene, no frames drawn in {dt:.0f} s"
+        else:
+            line = (f"stats: {self.n} frames in {dt:.1f} s = {self.n / dt:.1f} fps"
+                    f"{'' if dynamic else ' (static scene)'}; compose {1000 * self.compose / self.n:.1f} ms, "
+                    f"show {1000 * self.show / self.n:.1f} ms avg, worst frame {1000 * self.worst:.1f} ms")
+        self.reset(now)
+        return line
+
+
+def _start_web(a, scene_path: Path, on_change=None):
+    from .web import load_password, make_server, start_in_thread, urls
+
+    pw = load_password(a.password_file)
+    srv = make_server(scene_path, a.bind, a.serve, pw, a.media_dir, a.max_upload << 20, on_change,
+                      quiet=not a.verbose)
+    start_in_thread(srv)
+    _log(f"web UI on {', '.join(urls(srv))}{' (password required)' if pw else ''}")
+    return srv
+
+
+def _sigterm_to_interrupt():
+    """systemd stops with SIGTERM: end like Ctrl-C, so the display is closed (blanked)."""
+    import signal
+    import threading
+
+    def handler(signum, frame):
+        raise KeyboardInterrupt
+
+    if threading.current_thread() is threading.main_thread():  # tests run `run` in a thread
+        signal.signal(signal.SIGTERM, handler)
+
+
 def cmd_run(a) -> int:
+    import threading
+
     from .display import open_display
     from .render import Renderer
 
     path = Path(a.scene)
     scene = Scene.load(path)
-    mtime = path.stat().st_mtime
+    key = _file_key(path)
     disp = open_display(a.display, (scene.width, scene.height))
     renderer = Renderer(path.resolve().parent)
+    changed = threading.Event()
+    srv = None
     period = 1.0 / a.fps
+    stats = _Stats(a.stats)
     t0 = time.monotonic()
-    shown = ticks = 0
-    frame = None
+    ticks = 0
+    dirty = True
+    last_show = 0.0
+    last_error = None
+    _sigterm_to_interrupt()
     try:
+        if a.serve:
+            srv = _start_web(a, path, changed.set)
         while disp.poll():
             now = time.monotonic()
-            try:  # live edits: reload when the scene file changes
-                m = path.stat().st_mtime
-                if m != mtime:
-                    mtime = m
+            k = _file_key(path)  # live edits: the web UI (event) or anyone else (file changed)
+            if changed.is_set() or k != key:
+                changed.clear()
+                key = k
+                try:
                     scene = Scene.load(path)
+                    dirty = True
+                    if a.verbose:
+                        _log(f"reloaded {path}")
+                except (OSError, ValueError) as e:
+                    _log(f"scene not reloaded: {e}")
+            dynamic = not renderer.is_static(scene)
+            if dirty or dynamic or (a.refresh and now - last_show >= a.refresh):
+                c0 = time.perf_counter()
+                try:
+                    frame = renderer.compose(scene, now - t0)
+                    last_error = None
+                except (OSError, ValueError, cv2.error) as e:  # e.g. a missing media file
+                    if str(e) != last_error:
+                        _log(f"cannot render: {e}")
+                        last_error = str(e)
                     frame = None
-                    _log(f"reloaded {path}")
-            except (OSError, ValueError) as e:
-                _log(f"scene not reloaded: {e}")
-            if frame is None or not renderer.is_static(scene):
-                frame = renderer.compose(scene, now - t0)
-                disp.show(frame)
-                shown += 1
-            elif shown == 0:
-                disp.show(frame)
-                shown += 1
+                c1 = time.perf_counter()
+                if frame is not None:
+                    disp.show(frame)
+                    stats.add(c1 - c0, time.perf_counter() - c1)
+                last_show = now
+                dirty = False
+            line = stats.maybe_log(now, dynamic)
+            if line:
+                _log(line)
             ticks += 1
             if a.frames and ticks >= a.frames:
                 break
@@ -251,8 +339,112 @@ def cmd_run(a) -> int:
     except KeyboardInterrupt:
         pass
     finally:
+        if srv is not None:
+            srv.shutdown()
+            srv.server_close()
         renderer.close()
         disp.close()
+    return 0
+
+
+def cmd_serve(a) -> int:
+    from .web import load_password, make_server, urls
+
+    pw = load_password(a.password_file)
+    srv = make_server(a.scene, a.bind, a.serve, pw, a.media_dir, a.max_upload << 20, quiet=not a.verbose)
+    _log(f"web UI on {', '.join(urls(srv))}{' (password required)' if pw else ''}")
+    _sigterm_to_interrupt()
+    try:
+        srv.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        srv.server_close()
+    return 0
+
+
+def cmd_bench(a) -> int:
+    """Timings of the paths `run` takes: a static two-surface scene, a 1080p video surface."""
+    import tempfile
+
+    from .render import Renderer
+
+    def timed(fn, n):
+        fn(0)  # warm-up: builds warps, opens sources
+        ts = []
+        for i in range(1, n + 1):
+            t = time.perf_counter()
+            fn(i)
+            ts.append(time.perf_counter() - t)
+        ts = np.array(ts) * 1000
+        return f"median {np.median(ts):.1f} ms, p90 {np.percentile(ts, 90):.1f} ms"
+
+    W, H = 1920, 1080
+    quad1 = [[200, 150], [1100, 220], [1050, 900], [260, 840]]
+    quad2 = [[1150, 200], [1750, 120], [1800, 760], [1180, 700]]
+    with tempfile.TemporaryDirectory() as tmp:
+        print(f"h713-map bench: python {sys.version.split()[0]}, OpenCV {cv2.__version__}, numpy {np.__version__}, "
+              f"{os.cpu_count()} CPUs, OpenCV threads {cv2.getNumThreads()}")
+        static = Scene(W, H)
+        static.add(Surface("grid", quad1, Content("grid", cells=8)))
+        static.add(Surface("orange", quad2, Content("color", color="#ff8800"), opacity=0.8, feather=12))
+        # first composition: everything is built (warp maps, alpha, content)
+        t = time.perf_counter()
+        r = Renderer(tmp)
+        r.compose(static)
+        print(f"static 2-surface scene, first frame (geometry set-up): {1000 * (time.perf_counter() - t):.0f} ms")
+        print(f"static 2-surface scene, after an edit of one surface: "
+              + timed(lambda i: (static.surfaces[0].corners.__setitem__(0, [200 + i % 2, 150]),
+                                 r.compose(static)), 10))
+        print(f"static 2-surface scene, unchanged (cached): " + timed(lambda i: r.compose(static), a.frames))
+        r.close()
+        video = a.video
+        if not video:
+            video = os.path.join(tmp, "clip.avi")
+            vw = cv2.VideoWriter(video, cv2.VideoWriter_fourcc(*"MJPG"), 30, (W, H))
+            g = np.zeros((H, W, 3), np.uint8)
+            for i in range(2 * a.frames + 4):  # long enough not to loop in the runs below (a loop seeks)
+                g[:] = (i * 6) % 255
+                cv2.putText(g, str(i), (800, 600), cv2.FONT_HERSHEY_SIMPLEX, 10, (255, 255, 255), 20)
+                vw.write(g)
+            vw.release()
+        cap = cv2.VideoCapture(video)
+        print(f"video: {video} {int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))}x{int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))} "
+              f"@ {cap.get(cv2.CAP_PROP_FPS):.1f} fps")
+
+        def read(i):
+            if not cap.read()[0]:
+                cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
+                cap.read()
+
+        print("  decode only: " + timed(read, a.frames))
+        cap.release()
+        vs = Scene(W, H)
+        vs.add(Surface("video", quad1, Content("video", path=os.path.abspath(video))))
+        r = Renderer(tmp)
+        fps = 30.0
+        print("  one video surface, per frame (decode + warp + blend): "
+              + timed(lambda i: r.compose(vs, i / fps), a.frames))
+        vs.add(Surface("orange", quad2, Content("color", color="#ff8800"), opacity=0.8, feather=12))
+        print("  + one static surface: " + timed(lambda i: r.compose(vs, (a.frames + i) / fps), a.frames))
+        frame = r.compose(vs, 0).copy()
+        r.close()
+        if a.display:
+            from .display import open_display
+
+            d = open_display(a.display, (W, H))
+            try:
+                print(f"show on {a.display}: " + timed(lambda i: d.show(frame), a.frames))
+            finally:
+                d.close()
+    return 0
+
+
+def cmd_fbcon(a) -> int:
+    from .display import set_fbcon
+
+    changed = set_fbcon(a.action == "bind", a.sysfs)
+    _log(f"fbcon {a.action}: {', '.join(changed) if changed else 'no framebuffer console found'}")
     return 0
 
 
@@ -312,7 +504,8 @@ def build_parser() -> argparse.ArgumentParser:
     c = sub.add_parser("calibrate", help="project Gray codes, decode the camera->projector map")
     c.add_argument("--camera", default="0", help="V4L2 index or /dev/videoN, or 'sim'")
     c.add_argument("--out", default="calib.npz")
-    c.add_argument("--display", help="pygame (default) | window | file:DIR")
+    c.add_argument("--display", default="auto", help=f"{DISPLAYS} (auto: fb when /dev/fb0 exists and "
+                                                     "WAYLAND_DISPLAY is unset, else pygame)")
     c.add_argument("--width", type=int, default=1920)
     c.add_argument("--height", type=int, default=1080)
     c.add_argument("--cam-width", type=int, default=1280)
@@ -373,13 +566,44 @@ def build_parser() -> argparse.ArgumentParser:
     r.add_argument("--t", type=float, default=0.0, help="time in seconds (video content)")
     r.set_defaults(func=cmd_render)
 
+    def web_args(sp):
+        sp.add_argument("--bind", default="0.0.0.0", help="address the web UI listens on")
+        sp.add_argument("--password-file", help="web UI password (first line); default $H713_MAP_PASSWORD, "
+                                                "none if unset")
+        sp.add_argument("--media-dir", help="where uploads go (default: media/ next to the scene)")
+        sp.add_argument("--max-upload", type=int, default=1024, help="largest upload in MiB")
+        sp.add_argument("--verbose", action="store_true", help="log every request and reload")
+
     u = sub.add_parser("run", help="show the scene full screen (reloads the scene file on change)")
     u.add_argument("--scene", required=True)
-    u.add_argument("--display", default="pygame", help="pygame | window | file:DIR")
+    u.add_argument("--display", default="auto", help=f"{DISPLAYS} (auto: fb when /dev/fb0 exists and "
+                                                     "WAYLAND_DISPLAY is unset, else pygame)")
     u.add_argument("--fps", type=float, default=30.0)
     u.add_argument("--frames", type=int, default=0, help="stop after N frame periods (0 = run)")
     u.add_argument("--duration", type=float, default=0.0, help="stop after N seconds (0 = run)")
+    u.add_argument("--serve", type=int, metavar="PORT", help="also serve the web UI on PORT (e.g. 8090)")
+    u.add_argument("--stats", type=float, default=10.0, help="log frame timing every N seconds (0 = off)")
+    u.add_argument("--refresh", type=float, default=5.0,
+                   help="draw a static scene again every N seconds (0 = only on change)")
+    web_args(u)
     u.set_defaults(func=cmd_run)
+
+    w = sub.add_parser("serve", help="web UI only (the scene file is what `run` shows)")
+    w.add_argument("--scene", required=True)
+    w.add_argument("--port", dest="serve", type=int, default=8090)
+    web_args(w)
+    w.set_defaults(func=cmd_serve)
+
+    f = sub.add_parser("fbcon", help="bind/unbind the framebuffer console (it draws over /dev/fb0)")
+    f.add_argument("action", choices=("bind", "unbind"))
+    f.add_argument("--sysfs", default="/sys")
+    f.set_defaults(func=cmd_fbcon)
+
+    b = sub.add_parser("bench", help="time composition and display (run it on the device)")
+    b.add_argument("--video", help="a video file to time (default: a generated 1080p MJPEG clip)")
+    b.add_argument("--frames", type=int, default=60)
+    b.add_argument("--display", help="also time showing frames on this display (e.g. fb)")
+    b.set_defaults(func=cmd_bench)
 
     m = sub.add_parser("sim-demo", help="whole pipeline on the simulator; writes before/after PNGs")
     m.add_argument("--rig", default="offset", choices=("coaxial", "offset"))

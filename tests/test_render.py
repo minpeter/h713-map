@@ -188,3 +188,60 @@ def test_mapped_grid_lands_on_box_faces(scan):
     print(f"\n[{rig.name}] mapped grid vs face geometry: {len(errors)} probes, median {np.median(errors):.2f} "
           f"cam px, max {errors.max():.2f} cam px")
     assert errors.max() <= 3.0
+
+
+def _video(path, colours, size=(64, 48), fps=10):
+    vw = cv2.VideoWriter(str(path), cv2.VideoWriter_fourcc(*"MJPG"), fps, size)
+    if not vw.isOpened():
+        pytest.skip("OpenCV build cannot write MJPG")
+    for c in colours:
+        vw.write(np.full((size[1], size[0], 3), c, np.uint8))
+    vw.release()
+
+
+def test_layer_cache_matches_plain_composition(tmp_path):
+    """static below video, the video, static above (feathered, translucent): the cached
+    path gives exactly the frame of a plain composition of the same pictures."""
+    _video(tmp_path / "v.avi", [(0, 0, 250), (0, 250, 0), (250, 0, 0)])
+    cap = cv2.VideoCapture(str(tmp_path / "v.avi"))
+    frames = [cap.read()[1] for _ in range(3)]
+    below = Surface("below", [[0, 0], [1200, 0], [1200, 800], [0, 800]], Content("grid", cells=5), feather=0)
+    vid = Surface("vid", [[300, 200], [1500, 260], [1400, 900], [350, 820]], Content("video", path="v.avi"),
+                  feather=6)
+    above = Surface("above", [[900, 500], [1800, 500], [1800, 1000], [900, 1000]],
+                    Content("color", color="#ffff00"), opacity=0.5, feather=10)
+    scene = _scene(below, vid, above, bg="#102030")
+    r = Renderer(tmp_path)
+    assert not r.is_static(scene)
+    for i, t in enumerate((0.0, 0.1, 0.2, 0.05)):
+        got = r.compose(scene, t)
+        assert not got.flags.writeable
+        idx = int(np.floor(t * 10)) % 3
+        cv2.imwrite(str(tmp_path / "f.png"), frames[idx])
+        ref_scene = _scene(below, Surface("vid", vid.corners, Content("image", path="f.png"), feather=6), above,
+                           bg="#102030")
+        ref = compose(ref_scene, renderer=Renderer(tmp_path))
+        assert np.array_equal(got, ref), t
+    base = r._base
+    r.compose(scene, 0.3)
+    assert r._base is base, "static layers below the video are not redrawn"
+    scene.surface("below").corners[0] = [10.0, 0.0]
+    r.compose(scene, 0.3)
+    assert r._base is not base
+    # test pattern on the video surface: static, and drawn as a grid
+    scene.surface("vid").test_pattern = True
+    assert r.is_static(scene)
+    scene.blackout = True
+    assert r.is_static(scene) and not r.compose(scene, 0.0).any()
+    r.close()
+
+
+def test_renderer_releases_replaced_content(tmp_path):
+    _video(tmp_path / "v.avi", [(0, 0, 250)] * 3)
+    s = _scene(Surface("v", [[0, 0], [100, 0], [100, 100], [0, 100]], Content("video", path="v.avi")))
+    r = Renderer(tmp_path)
+    r.compose(s, 0)
+    assert any(k[0] == "video" for k in r._sources)
+    s.surface("v").content = Content("color", color="#00ff00")
+    r.compose(s, 0)
+    assert not any(k[0] == "video" for k in r._sources) and len(r._warps) == 1

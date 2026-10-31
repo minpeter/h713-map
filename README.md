@@ -2,12 +2,14 @@
 
 Projection mapping for the MagCubic HY320 (Allwinner H713, 1920x1080 panel) running the
 H713 Linux project's Debian 13 image. A USB webcam next to the lens scans the room with
-Gray-code patterns; you mark surfaces (a wall section, the faces of a box) and give each one
-an image, a video, a colour or a test grid. `h713-map run` then draws them full screen,
-warped so that each picture sits on its surface.
+Gray-code patterns. You mark surfaces (a wall section, the faces of a box) and give each one
+an image, a video, a colour or a test grid. `h713-map run` then draws them full screen on the
+projector's framebuffer, warped so that each picture sits on its surface. A web editor on the
+projector's own Wi-Fi lets you drag corners from a phone while the wall updates live.
 
-Everything here was built and tested **in a simulator** (`h713map/sim.py`). No device and no
-camera were available. The numbers below come from the simulator, not from a real room.
+The scan, the accuracy numbers and the camera code were developed **in a simulator**
+(`h713map/sim.py`), because no camera was available. The framebuffer output path was
+confirmed on a real HY320. The numbers below come from the simulator, not from a real room.
 
 ## How it works
 
@@ -48,49 +50,135 @@ centres at integers (OpenCV convention). Frames are numpy `uint8` BGR.
 | `h713map/surfaces.py` | `Scene`, `Surface` (quad or mesh), `Content`; JSON I/O; `surface_from_camera` |
 | `h713map/render.py` | `compose(scene, t)`, `Renderer` (caches warps and content), test-grid content, looping video |
 | `h713map/detect.py` | automatic planar-quad detection from a scan |
-| `h713map/display.py` | `FileDisplay`, `PygameDisplay` (pygame imported only there), `SimDisplay` |
+| `h713map/display.py` | `FramebufferDisplay` (`/dev/fb0`, BGRX, no per-frame allocation), `FileDisplay`, `PygameDisplay` (pygame imported only there), `SimDisplay`; fbcon bind/unbind |
+| `h713map/web.py`, `h713map/webui/` | web editor and JSON API (stdlib `http.server`; plain HTML/JS/CSS, no external resources) |
 | `h713map/camera.py` | `V4L2Camera` (manual exposure/WB/focus through OpenCV and `v4l2-ctl`, frame averaging, queue flush), `auto_lock`, `SimCamera` |
 | `h713map/sim.py` | simulator: pinhole projector 1920x1080, pinhole camera 1280x720 with lens distortion, a wall plus a rotated box (3 faces visible), ambient light, projector gamma, black level and defocus, camera blur and noise, 2x2 supersampling; rigs `coaxial` (camera 6 cm above the lens) and `offset` (30 cm to the side, 5 deg toe-in) |
-| `h713map/cli.py` | the `h713-map` command |
+| `h713map/cli.py` | the `h713-map` command (`calibrate`, `detect-surfaces`, `scene ...`, `render`, `run`, `serve`, `fbcon`, `bench`, `sim-demo`) |
+| `systemd/h713-map.service` | the mapping mode on the device |
+| `deploy/install-on-device.sh` | installer, run on the device from a copied tree |
 | `tests/` | pytest suite (see "Accuracy") |
 
 ## On the device
 
-Debian 13 packages needed: `python3`, `python3-numpy`, `python3-opencv`, `python3-pygame`
-(SDL2 with its Wayland backend, which comes in through `libsdl2-2.0-0`), and `v4l-utils`
-(`v4l2-ctl`, recommended for the camera lock). `cage` and `seatd` are already part of the
-image's `desktop` profile. Install without pulling anything from PyPI:
+### Output: the framebuffer, not Wayland
+
+On the HY320's display firmware, the video plane is dark. That is the plane h713-warp draws
+Wayland clients (cage, Kodi) onto, so cage cannot be used for output there. The RGB (primary)
+plane works: `/dev/fb0`, 1920x1080, 32 bpp, B,G,R,X byte order. h713-tv, h713-warp, h713-osd
+and h713-keys must be stopped, and the framebuffer console must be unbound.
+`FramebufferDisplay` writes there directly. `--display` defaults to `auto`, which picks `fb`
+when `/dev/fb0` exists and `WAYLAND_DISPLAY` is unset, and `pygame` otherwise, for example on
+a desktop.
+
+### Install
+
+Needs Debian's `python3` (3.11 or newer; 3.13 on the image), `python3-numpy` and
+`python3-opencv`. They are checked, not installed, because the projector's AP has no
+internet. `python3-pygame` is only needed for a window on a desktop. `v4l-utils` (`v4l2-ctl`)
+is recommended once a camera is attached.
 
 ```sh
-apt install python3-numpy python3-opencv python3-pygame v4l-utils
-python3 -m venv --system-site-packages /opt/h713-map
-/opt/h713-map/bin/pip install --no-deps /path/to/h713-map
-ln -s /opt/h713-map/bin/h713-map /usr/local/bin/h713-map
-# or, without installing: cd h713-map && python3 -m h713map ...
+scp -r h713-map root@192.168.4.1:/tmp/          # from the PC (exclude .venv/ and out/)
+ssh root@192.168.4.1 sh /tmp/h713-map/deploy/install-on-device.sh
 ```
 
-Full-screen output works the same way as the image's Kodi unit (`h713-kodi.service`). cage is
-a Wayland client of h713-warp's server, and h713-warp draws cage's picture through the
-keystone. Stop Kodi, the desktop and the browser first, because h713-warp keeps a single
-fullscreen client. Put h713-tv's source on `client` (or `auto`), as `h713-kodi-switch source`
-does for the Kodi unit. Then run as root, or as a user in the `video`, `render` and `input`
-groups:
+The installer puts the package in `/opt/h713-map/h713map/`. It installs the wrapper
+`/usr/local/bin/h713-map` (`PYTHONPATH=/opt/h713-map exec python3 -m h713map "$@"`) and the
+unit `/etc/systemd/system/h713-map.service`, which is not enabled. It also creates
+`/var/lib/h713-map/scene.json`, a single full-frame test grid that an existing scene is kept
+over, `/var/lib/h713-map/media/` and `/etc/h713/h713-map.env`. Running it again updates the
+program and keeps the scene. To test it on a PC:
+`ROOT=/tmp/x PYTHON=.venv/bin/python sh deploy/install-on-device.sh`.
+
+### Mapping mode (systemd)
 
 ```sh
-export LIBSEAT_BACKEND=seatd WAYLAND_DISPLAY=/run/h713-warp/wayland
-export WLR_BACKENDS=wayland,libinput WLR_RENDERER=gles2
-export WLR_RENDER_DRM_DEVICE=/dev/dri/by-path/platform-1800000.gpu-render
-cage -- h713-map run --scene /var/lib/h713-map/scene.json
+systemctl start h713-map     # the projector switches to mapping mode
+systemctl stop h713-map      # back to the normal picture (HDMI, Kodi, ...)
+journalctl -fu h713-map      # log, including a timing line every 10 s
 ```
 
-The shortest form is `WAYLAND_DISPLAY=/run/h713-warp/wayland cage -- h713-map run --scene scene.json`.
-That works when the remaining variables already come from the environment. Inside cage,
-`PygameDisplay` picks SDL's Wayland driver because `WAYLAND_DISPLAY` is set, and it takes the
-output's size. Press Esc or q to quit, which ends cage too. `run` reloads the scene file
-whenever it changes, so you can edit corners over ssh while the picture is up. Turn the
-keystone off (neutral corners) before you scan. The scan measures whatever the panel shows,
-and the scan and the mapping only agree if the keystone stays the same. The same
-`cage -- h713-map calibrate ...` command line gives the scan its fullscreen window.
+The unit conflicts with `h713-osd`, `h713-warp` and `h713-keys`, so systemd stops them. Kodi,
+the desktop and the browser end along with h713-warp. Before the start, the unit stops every
+`h713-tv@` instance and unbinds fbcon. Then it runs
+`h713-map run --display fb --scene /var/lib/h713-map/scene.json --serve 8090`.
+However the service ends (stop, crash or kill), `ExecStopPost` binds fbcon again and starts
+`h713-tv@video1`, `h713-warp`, `h713-osd` and `h713-keys` with `--no-block`. A blocking start of a
+unit it conflicts with, issued while the unit is stopping, would deadlock. The service runs as
+root because it writes `/dev/fb0` and needs systemctl. The file system is read-only for it,
+except `/var/lib/h713-map`. On SIGTERM, `run` blanks the framebuffer before it exits.
+
+### Web editor
+
+Join the projector's Wi-Fi (`h713`) with a phone and open `http://192.168.4.1:8090/`.
+
+* A 16:9 canvas shows the 1920x1080 frame with every surface. Drag a corner (or a mesh point)
+  with a finger or the mouse, or drag inside a surface to move it. The arrow buttons and the
+  keyboard arrows nudge the selected point, or the whole surface, by 0.5, 1, 5 or 20 px.
+* Every change is written atomically to the scene file: a temporary file in the same
+  directory, then fsync and rename. `run` in the same process redraws at once, and other
+  `run`s pick it up by watching the file.
+* You can add, delete, rename and reorder surfaces, and switch them on and off. Content can be
+  a test grid (colour, cells), a solid colour, or an image or video from the media directory.
+  You can upload from the phone; files are streamed to `media/` next to the scene, with the
+  name cleaned up and never overwriting an existing file. Opacity, soft edge, and mesh size
+  (2x2 = quad) are adjustable.
+* The **test pattern** toggle per surface shows an 8x8 white grid in place of the content,
+  which helps alignment. **Blackout** shows black and keeps the scene.
+* Edits are guarded by a scene revision. A phone that edits an older version gets the current
+  scene back instead of overwriting someone else's change. Idle pages pick up changes made
+  elsewhere.
+* Auth: the AP password is public, so set `H713_MAP_PASSWORD=...` in `/etc/h713/h713-map.env`.
+  The browser then asks for it, and any user name works. Plain `h713-map run/serve` uses
+  `--password-file FILE`, or the same variable. `--bind ADDRESS` restricts where the editor
+  listens.
+* API: `GET/PUT /api/scene`, `POST /api/mesh`, `POST /api/upload` (multipart, or the raw body
+  with `?name=`), `DELETE /api/media?path=media/NAME`. For example:
+  `curl --data-binary @clip.mp4 'http://192.168.4.1:8090/api/upload?name=clip.mp4'`.
+
+`h713-map serve --scene PATH --port 8090` runs the editor alone. `run --serve PORT` runs both
+in one process, and the unit uses that.
+
+### Speed
+
+`run` composes nothing while the scene is static: no video, or blackout. It redraws only
+after an edit, and once every `--refresh` seconds (5) in case something else drew over the
+framebuffer. With video, the layers below the first video surface are cached as one base
+picture, and static layers above it keep their warped picture. Each frame then costs a copy
+of the base, plus a decode, a `remap` and a blend for each video surface. The blend copies the
+opaque interior with `cv2.copyTo` and blends only the antialiased rim. A video that falls
+behind drops frames by grabbing without decoding instead of seeking. `--stats N` (default 10 s)
+logs fps and compose/show times. `h713-map bench [--video FILE] [--display fb]` measures the
+same paths on the device.
+
+Measured on this x86 VM (OpenCV 5.0, while the VM was heavily loaded with a load average of
+about 65 on 24 CPUs, so these numbers are pessimistic for x86). The 1080p MJPEG test clip was
+warped onto a 900x750 px quad:
+
+| | median | p90 |
+|---|---|---|
+| static 2-surface scene, unchanged (cached) | 0.2 ms | 0.3 ms |
+| static 2-surface scene, after an edit (warp maps rebuilt) | 100-150 ms | 120-220 ms |
+| one 1080p video surface per frame (decode + warp + blend) | 23-42 ms | 46-86 ms |
+| decode alone (1080p MJPEG) | 8-10 ms | 18-24 ms |
+| `FramebufferDisplay.show` (1080p into a file-backed fake fb0) | 0.2-2.6 ms | |
+
+On the A53 [INFERENCE, not measured]: a Cortex-A53 at about 1.4 GHz is several times slower
+per core than this x86. Expect the static path to stay free, an edit to take about 0.5-1 s to
+show, and a 1080p video surface to land around 5-15 fps. Software decode of 1080p H.264
+dominates; OpenCV does not use the cedrus hardware decoder. For smooth video, encode clips at
+the size the surface has on the wall (for example 960x540) and at 25-30 fps. Run
+`h713-map bench` on the device for the real numbers.
+
+### Desktop / Wayland (not the HY320)
+
+On a machine whose Wayland output works, `cage -- h713-map run --display pygame --scene ...`
+(with `WAYLAND_DISPLAY` set) shows a fullscreen SDL window. On the HY320 that plane is dark,
+as described above.
+
+Turn the keystone off (neutral corners) before you scan. The scan measures whatever the panel
+shows, and the scan and the mapping only agree if the keystone stays the same.
 
 ## Calibration procedure
 
@@ -114,17 +202,17 @@ and the scan and the mapping only agree if the keystone stays the same. The same
    `v4l2-ctl --list-ctrls` (new and old kernel names both work), and OpenCV's properties are
    set as well. Alternatively, set `--exposure N [--gain G]` yourself. `--no-lock` leaves the
    camera alone, which is not recommended.
-4. **Scan**:
+4. **Scan** (the projector in mapping mode, or at least with the services stopped and fbcon unbound
+   as in the unit; `systemctl stop h713-map` first if it runs, then e.g. `h713-map fbcon unbind`):
    ```sh
-   cage -- h713-map calibrate --camera 0 --out calib.npz --settle 0.3 --average 2
+   h713-map calibrate --camera 0 --display fb --out calib.npz --settle 0.3 --average 2
    ```
    `--settle` is the time between showing a pattern and capturing. It must cover the panel
-   path latency (h713-tv/warp) and the camera's exposure. The camera's queued frames are
-   discarded after the wait. The command writes `calib.npz`, `calib.png` (colour = decoded
-   projector x/y, black = invalid) and `calib-camera.png` (the camera picture under full
-   white). If `calib.png` has noise speckles on lit surfaces, raise `--settle` or
-   `--average`. If it has holes on dark surfaces, increase the exposure or lower
-   `--min-contrast`.
+   latency and the camera's exposure. The camera's queued frames are discarded after the
+   wait. The command writes `calib.npz`, `calib.png` (colour = decoded projector x/y,
+   black = invalid) and `calib-camera.png` (the camera picture under full white). If
+   `calib.png` has noise speckles on lit surfaces, raise `--settle` or `--average`. If it has
+   holes on dark surfaces, increase the exposure or lower `--min-contrast`.
 5. **Surfaces**: open `calib-camera.png` and note each surface's corners in camera pixels (any
    order; they are sorted top-left, top-right, bottom-right, bottom-left):
    ```sh
@@ -142,7 +230,9 @@ and the scan and the mapping only agree if the keystone stays the same. The same
    Surfaces are drawn in list order, so later ones lie on top. Use `--feather` (px) to set
    the soft edge and `--opacity` for transparency. Relative content paths are relative to the
    scene file.
-6. **Run**: use `cage -- h713-map run --scene scene.json` (`--fps`, default 30).
+6. **Run**: `systemctl start h713-map` (scene `/var/lib/h713-map/scene.json`; give it the
+   scene you built, or build it in the web editor), or `h713-map run --scene scene.json --serve 8090`
+   by hand (`--fps`, default 30). The editor can then fine-tune corners by eye.
 
 ## Development (this VM)
 
@@ -188,9 +278,10 @@ Projector error is in projector pixels; grid-line error is in camera pixels.
 
 ## Limits
 
-* CPU compositor only. On 4x Cortex-A53, expect a few tens of ms per video surface per frame
-  (one remap plus one blend over its bounding box), measured on x86 only. A GLES path, with
-  the same meshes and maps as textures, is the obvious next step if video stutters.
-* `PygameDisplay` was tested here with SDL's dummy driver only, not under cage or Wayland.
+* CPU compositor only. A GLES path, with the same meshes and maps as textures, is the
+  obvious next step if video stutters on the A53.
+* The framebuffer has no double buffering, so a frame can tear while it is written (about
+  0.2-3 ms on x86 for 1080p; slower into real fb memory on the A53).
+* `PygameDisplay` was tested here with SDL's dummy driver only.
 * `V4L2Camera` was not run against a real camera: none was available. Its control handling
   follows UVC/V4L2 conventions, and the `--list-ctrls` parser is tested on sample output.

@@ -77,3 +77,66 @@ def test_sim_demo_and_calibrate(tmp_path):
     assert main(["calibrate", "--camera", "sim", "--rig", "coaxial", "--phase-period", "0",
                  "--out", str(tmp_path / "c.npz")]) == 0
     assert (tmp_path / "c.png").exists()
+
+
+def _free_port():
+    import socket
+
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+def test_run_with_web_ui_updates_live(tmp_path):
+    import http.client
+    import threading
+    import time
+
+    scene = tmp_path / "s.json"
+    main(["scene", "new", str(scene), "--background", "#102030"])
+    frames = tmp_path / "frames"
+    port = _free_port()
+    t = threading.Thread(target=main, args=([
+        "run", "--scene", str(scene), "--display", f"file:{frames}", "--fps", "50", "--duration", "4",
+        "--refresh", "0", "--serve", str(port), "--bind", "127.0.0.1"],), daemon=True)
+    t.start()
+
+    def req(method, url, body=None):
+        for _ in range(50):
+            try:
+                c = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                c.request(method, url, body=json.dumps(body) if body is not None else None,
+                          headers={"Content-Type": "application/json"})
+                r = c.getresponse()
+                return r.status, json.loads(r.read())
+            except ConnectionRefusedError:
+                time.sleep(0.05)
+        raise AssertionError("web UI did not come up")
+
+    status, st = req("GET", "/api/scene")
+    assert status == 200
+    st["scene"]["background"] = "#ff0000"
+    assert req("PUT", "/api/scene", {"rev": st["rev"], "scene": st["scene"]})[0] == 200
+    time.sleep(0.5)
+    t.join(10)
+    files = sorted(frames.iterdir())
+    assert len(files) == 2  # the first picture and the one after the edit
+    assert tuple(cv2.imread(str(files[0]))[0, 0]) == (48, 32, 16)
+    assert tuple(cv2.imread(str(files[-1]))[0, 0]) == (0, 0, 255)
+
+
+def test_run_logs_timing(tmp_path, capsys):
+    vid = tmp_path / "v.avi"
+    vw = cv2.VideoWriter(str(vid), cv2.VideoWriter_fourcc(*"MJPG"), 25, (320, 180))
+    for i in range(10):
+        vw.write(np.full((180, 320, 3), 20 * i, np.uint8))
+    vw.release()
+    scene = tmp_path / "s.json"
+    main(["scene", "new", str(scene)])
+    main(["scene", "add-surface", str(scene), "--name", "v", "--content", f"video:{vid}",
+          "--corners", "100,100 900,100 900,600 100,600"])
+    assert main(["run", "--scene", str(scene), "--display", f"file:{tmp_path / 'f'}", "--duration", "1.3",
+                 "--stats", "0.5", "--fps", "20"]) == 0
+    err = capsys.readouterr().err
+    assert "stats:" in err and "fps" in err and "compose" in err
+    assert len(list((tmp_path / "f").iterdir())) >= 10
