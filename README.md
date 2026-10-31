@@ -148,7 +148,7 @@ and the scan and the mapping only agree if the keystone stays the same. The same
 
 ```sh
 uv venv -p 3.13 .venv            # Debian 13 ships Python 3.13
-uv pip install -p .venv/bin/python -e '.[pip,display,test]' PyOpenGL
+uv pip install -p .venv/bin/python -e '.[pip,display,test]'
 .venv/bin/pytest -s              # -s prints the measured accuracy
 .venv/bin/h713-map sim-demo      # out/before.png, out/after.png, ...
 ```
