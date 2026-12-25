@@ -9,17 +9,42 @@
 <body>
 <header>
   <b>h713-map</b>
-  <span id="status" class="muted">loading…</span>
+  <span id="status" class="muted">connecting…</span>
   <span class="grow"></span>
   <label class="inline" title="colour around the surfaces">bg <input type="color" id="background"></label>
   <button id="blackout" type="button">Blackout</button>
 </header>
 
-<div id="stage"><canvas id="canvas"></canvas></div>
+<div id="demo-banner" class="demo-banner" role="status" aria-live="polite" hidden>
+  <span><b>Offline demo</b> — edits stay local to this browser and are not sent to a projector.</span>
+  <button id="demo-reconnect" type="button">Reconnect</button>
+</div>
+
+<div id="stage">
+  <canvas id="canvas"></canvas>
+  <div id="offline-card" class="offline-card" role="region" aria-label="Projector connection status" hidden>
+    <div class="offline-panel">
+      <span class="offline-badge">Offline</span>
+      <h1 class="offline-title">Projector server not connected</h1>
+      <p id="offline-detail" class="offline-detail">The scene API is currently unreachable at this address.</p>
+      <ol class="offline-steps">
+        <li>Start the web server on the projector: <code>h713-map run --serve</code></li>
+        <li>Connect your phone or laptop to the projector Wi-Fi AP or local network</li>
+        <li>Retry below, or open the local demo canvas to preview controls offline</li>
+      </ol>
+      <div class="offline-actions">
+        <button id="offline-retry" type="button" class="primary">Retry connection</button>
+        <button id="offline-demo" type="button">Open offline demo</button>
+      </div>
+    </div>
+  </div>
+</div>
 
 <div class="row">
   <button id="add" type="button">+ Surface</button>
-  <select id="surface-select" aria-label="surface"></select>
+  <select id="surface-select" aria-label="surface">
+    <option value="" disabled selected>No surfaces</option>
+  </select>
   <span id="point-info" class="muted"></span>
 </div>
 

@@ -14,6 +14,106 @@ let sel = -1;       // selected surface index
 let selPoint = null; // {r, c} selected control point of the selected surface
 let drag = null;
 let saving = false, pending = false, saveTimer = null, lastActivity = 0;
+let demoMode = false;
+let offline = false;
+
+function createDemoScene() {
+  return {
+    width: 1920,
+    height: 1080,
+    background: "#0b0d12",
+    blackout: false,
+    surfaces: [
+      {
+        name: "wall-left",
+        corners: [[180, 170], [880, 140], [910, 860], [160, 890]],
+        content: { kind: "grid", color: "#ffffff", cells: 4, line: 0 },
+        opacity: 1,
+        feather: 2,
+        enabled: true,
+        test_pattern: true,
+      },
+      {
+        name: "panel-right",
+        corners: [[1040, 220], [1740, 260], [1700, 840], [1020, 820]],
+        content: { kind: "color", color: "#2f6fed", cells: 4, line: 0 },
+        opacity: 0.85,
+        feather: 4,
+        enabled: true,
+        test_pattern: false,
+      },
+    ],
+  };
+}
+
+function setEditorEnabled(enabled) {
+  $("add").disabled = !enabled;
+  $("blackout").disabled = !enabled;
+  $("background").disabled = !enabled;
+  $("step").disabled = !enabled;
+  $("surface-select").disabled = !enabled || !scene || scene.surfaces.length === 0;
+  document.querySelectorAll("#nudge button").forEach((b) => { b.disabled = !enabled; });
+}
+
+function showOffline(detail) {
+  offline = true;
+  demoMode = false;
+  scene = null;
+  rev = null;
+  sel = -1;
+  selPoint = null;
+  $("stage").classList.add("is-offline");
+  $("offline-card").hidden = false;
+  $("demo-banner").hidden = true;
+  $("props").hidden = true;
+  $("offline-detail").textContent = detail;
+  const ss = $("surface-select");
+  ss.innerHTML = "";
+  const opt = new Option("No surfaces (offline)", "", true, true);
+  opt.disabled = true;
+  ss.add(opt);
+  $("point-info").textContent = "";
+  setEditorEnabled(false);
+  setStatus("offline", "warn");
+}
+
+function hideOffline() {
+  offline = false;
+  $("stage").classList.remove("is-offline");
+  $("offline-card").hidden = true;
+  $("demo-banner").hidden = !demoMode;
+  setEditorEnabled(true);
+}
+
+function enterDemoMode() {
+  demoMode = true;
+  offline = false;
+  hideOffline();
+  apply({ scene: createDemoScene(), rev: "demo-local", media: [] });
+  setStatus("demo mode (local)", "warn");
+}
+
+function buildLocalMesh(corners, rows, cols) {
+  const [tl, tr, br, bl] = corners;
+  const grid = [];
+  for (let r = 0; r < rows; r++) {
+    const v = rows === 1 ? 0 : r / (rows - 1);
+    const row = [];
+    for (let c = 0; c < cols; c++) {
+      const u = cols === 1 ? 0 : c / (cols - 1);
+      const topX = tl[0] + (tr[0] - tl[0]) * u;
+      const topY = tl[1] + (tr[1] - tl[1]) * u;
+      const botX = bl[0] + (br[0] - bl[0]) * u;
+      const botY = bl[1] + (br[1] - bl[1]) * u;
+      row.push([
+        Math.round((topX + (botX - topX) * v) * 10) / 10,
+        Math.round((topY + (botY - topY) * v) * 10) / 10,
+      ]);
+    }
+    grid.push(row);
+  }
+  return grid;
+}
 
 // ---- server ---------------------------------------------------------------------------------
 async function api(method, url, body) {
@@ -49,17 +149,35 @@ function apply(state) {
 }
 
 async function load() {
+  const retryBtn = $("offline-retry");
+  if (retryBtn) retryBtn.disabled = true;
+  setStatus("connecting…");
   try {
     const { status, data } = await api("GET", "api/scene");
-    if (status !== 200) return setStatus(errorText(data, status), "err");
+    if (status !== 200 || !data || !data.scene) {
+      const reason = status === 404
+        ? "Endpoint api/scene returned 404 — static preview or projector backend is not running."
+        : `Projector API returned ${errorText(data, status)}.`;
+      showOffline(reason);
+      return;
+    }
+    demoMode = false;
+    hideOffline();
     apply(data);
     setStatus("ready", "ok");
   } catch (e) {
-    setStatus("cannot reach the projector: " + e, "err");
+    showOffline("Cannot reach the projector API from this browser.");
+  } finally {
+    if (retryBtn) retryBtn.disabled = false;
   }
 }
 
 async function save() {
+  if (!scene) return;
+  if (demoMode) {
+    setStatus("demo mode (local)", "warn");
+    return;
+  }
   if (saving) { pending = true; return; }
   saving = true;
   pending = false;
@@ -156,6 +274,7 @@ function draw() {
   if (!scene) return;
   const dpr = window.devicePixelRatio || 1;
   const w = canvas.clientWidth, h = w * scene.height / scene.width;
+  if (!w) return;
   canvas.style.height = h + "px";
   canvas.width = Math.round(w * dpr);
   canvas.height = Math.round(h * dpr);
@@ -309,7 +428,15 @@ function refreshAll() {
   $("background").value = scene.background;
   const ss = $("surface-select");
   ss.innerHTML = "";
-  scene.surfaces.forEach((s, i) => ss.add(new Option(`${i + 1}. ${s.name}`, String(i), false, i === sel)));
+  if (scene.surfaces.length === 0) {
+    const opt = new Option("No surfaces", "", true, true);
+    opt.disabled = true;
+    ss.add(opt);
+    ss.disabled = true;
+  } else {
+    ss.disabled = false;
+    scene.surfaces.forEach((s, i) => ss.add(new Option(`${i + 1}. ${s.name}`, String(i), false, i === sel)));
+  }
   refreshProps();
   draw();
 }
@@ -345,6 +472,10 @@ function refreshProps() {
 
 function current() { return scene && scene.surfaces[sel]; }
 
+$("offline-retry").addEventListener("click", () => load());
+$("offline-demo").addEventListener("click", () => enterDemoMode());
+$("demo-reconnect").addEventListener("click", () => load());
+
 $("surface-select").addEventListener("change", (e) => { sel = +e.target.value; selPoint = null; refreshAll(); });
 
 $("add").addEventListener("click", () => {
@@ -362,11 +493,13 @@ $("add").addEventListener("click", () => {
   saveNow();
 });
 
-$("blackout").addEventListener("click", () => { scene.blackout = !scene.blackout; refreshAll(); saveNow(); });
-$("background").addEventListener("change", (e) => { scene.background = e.target.value; refreshAll(); saveNow(); });
+$("blackout").addEventListener("click", () => { if (!scene) return; scene.blackout = !scene.blackout; refreshAll(); saveNow(); });
+$("background").addEventListener("change", (e) => { if (!scene) return; scene.background = e.target.value; refreshAll(); saveNow(); });
 
 $("p-name").addEventListener("change", (e) => {
-  const s = current(), v = e.target.value.trim();
+  const s = current();
+  if (!s) return;
+  const v = e.target.value.trim();
   if (!v || scene.surfaces.some((o) => o !== s && o.name === v)) {
     setStatus("names must be unique and not empty", "warn");
     e.target.value = s.name;
@@ -376,11 +509,13 @@ $("p-name").addEventListener("change", (e) => {
   refreshAll();
   saveNow();
 });
-$("p-enabled").addEventListener("change", (e) => { current().enabled = e.target.checked; refreshAll(); saveNow(); });
-$("p-test").addEventListener("change", (e) => { current().test_pattern = e.target.checked; refreshAll(); saveNow(); });
+$("p-enabled").addEventListener("change", (e) => { if (!current()) return; current().enabled = e.target.checked; refreshAll(); saveNow(); });
+$("p-test").addEventListener("change", (e) => { if (!current()) return; current().test_pattern = e.target.checked; refreshAll(); saveNow(); });
 
 $("p-kind").addEventListener("change", (e) => {
-  const s = current(), kind = e.target.value;
+  const s = current();
+  if (!s) return;
+  const kind = e.target.value;
   if (kind === "image" || kind === "video") {
     const f = media.find((m) => m.kind === kind);
     if (!f) {
@@ -397,22 +532,29 @@ $("p-kind").addEventListener("change", (e) => {
   refreshAll();
   saveNow();
 });
-$("p-color").addEventListener("change", (e) => { current().content.color = e.target.value; refreshAll(); saveNow(); });
+$("p-color").addEventListener("change", (e) => { if (!current()) return; current().content.color = e.target.value; refreshAll(); saveNow(); });
 $("p-cells").addEventListener("change", (e) => {
+  if (!current()) return;
   const v = Math.max(1, Math.min(64, parseInt(e.target.value, 10) || 4));
   current().content.cells = v;
   refreshAll();
   saveNow();
 });
-$("p-media").addEventListener("change", (e) => { current().content.path = e.target.value; saveNow(); });
-$("p-opacity").addEventListener("input", (e) => { current().opacity = +e.target.value; draw(); saveSoon(); });
+$("p-media").addEventListener("change", (e) => { if (!current()) return; current().content.path = e.target.value; saveNow(); });
+$("p-opacity").addEventListener("input", (e) => { if (!current()) return; current().opacity = +e.target.value; draw(); saveSoon(); });
 $("p-feather").addEventListener("change", (e) => {
+  if (!current()) return;
   current().feather = Math.max(0, Math.min(200, +e.target.value || 0));
   refreshAll();
   saveNow();
 });
 
 $("p-file").addEventListener("change", (e) => {
+  if (demoMode) {
+    e.target.value = "";
+    setStatus("media uploads require a live projector connection", "warn");
+    return;
+  }
   const file = e.target.files[0];
   if (!file) return;
   const fd = new FormData();
@@ -446,7 +588,20 @@ $("p-file").addEventListener("change", (e) => {
 
 $("p-mesh").addEventListener("click", async () => {
   const s = current();
-  const rows = parseInt($("p-rows").value, 10), cols = parseInt($("p-cols").value, 10);
+  if (!s) return;
+  const rows = Math.max(2, Math.min(32, parseInt($("p-rows").value, 10) || 2));
+  const cols = Math.max(2, Math.min(32, parseInt($("p-cols").value, 10) || 2));
+  if (demoMode) {
+    if (rows === 2 && cols === 2) {
+      delete s.mesh;
+    } else {
+      s.mesh = buildLocalMesh(s.corners, rows, cols);
+    }
+    selPoint = null;
+    refreshAll();
+    setStatus(`${s.name}: ${rows} × ${cols} (demo)`, "warn");
+    return;
+  }
   await flush();
   const { status, data } = await api("POST", "api/mesh", { rev, name: s.name, rows, cols });
   if (status === 200 || status === 409) {
@@ -483,10 +638,10 @@ window.addEventListener("resize", draw);
 
 // pick up edits made elsewhere (another phone, the command line) while idle
 setInterval(async () => {
-  if (drag || saving || saveTimer || Date.now() - lastActivity < 3000) return;
+  if (demoMode || offline || drag || saving || saveTimer || Date.now() - lastActivity < 3000) return;
   try {
     const { status, data } = await api("GET", "api/scene");
-    if (status === 200 && data.rev !== rev && !drag && !saving && !saveTimer) {
+    if (status === 200 && data && data.rev !== rev && !drag && !saving && !saveTimer) {
       const keepSel = sel;
       apply(data);
       sel = Math.min(keepSel, scene.surfaces.length - 1);
@@ -495,4 +650,8 @@ setInterval(async () => {
   } catch (e) { /* offline for a moment */ }
 }, 4000);
 
-load();
+if (new URLSearchParams(window.location.search).get("demo") === "1") {
+  enterDemoMode();
+} else {
+  load();
+}
